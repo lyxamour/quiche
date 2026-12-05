@@ -42,8 +42,8 @@ use crate::recovery::MAX_PTO_PROBES_COUNT;
 use crate::recovery::PACKET_REORDER_TIME_THRESHOLD;
 
 use super::bbr2::BBRv2;
-use super::pacer::Sender;
 use super::pacer::Pacer;
+use super::pacer::Sender;
 use super::Acked;
 use super::Lost;
 
@@ -475,8 +475,6 @@ pub struct GRecovery {
 
     bytes_in_flight: BytesInFlight,
 
-    bytes_sent: usize,
-
     pub bytes_lost: u64,
 
     max_datagram_size: usize,
@@ -514,14 +512,15 @@ impl GRecovery {
 
     pub fn new(recovery_config: &RecoveryConfig) -> Option<Self> {
         let cc = match recovery_config.cc_algorithm {
-            CongestionControlAlgorithm::Bbr2Gcongestion =>
+            CongestionControlAlgorithm::Bbr2Gcongestion => {
                 Sender::Bbr2(BBRv2::new(
                     recovery_config.initial_congestion_window_packets,
                     MAX_WINDOW_PACKETS,
                     recovery_config.max_send_udp_payload_size,
                     recovery_config.initial_rtt,
                     recovery_config.custom_bbr_params.as_ref(),
-                )),
+                ))
+            },
             _ => return None,
         };
 
@@ -540,7 +539,6 @@ impl GRecovery {
 
             loss_thresh: LossThreshold::new(recovery_config),
             bytes_in_flight: Default::default(),
-            bytes_sent: 0,
             bytes_lost: 0,
 
             max_datagram_size: recovery_config.max_send_udp_payload_size,
@@ -644,8 +642,8 @@ impl GRecovery {
                 }
 
                 // Include max_ack_delay and backoff for Application Data.
-                duration += self.rtt_stats.max_ack_delay *
-                    2_u32.saturating_pow(self.pto_count);
+                duration += self.rtt_stats.max_ack_delay
+                    * 2_u32.saturating_pow(self.pto_count);
             }
 
             let new_time = self.epochs[e]
@@ -670,8 +668,8 @@ impl GRecovery {
             return;
         }
 
-        if self.bytes_in_flight.is_zero() &&
-            handshake_status.peer_verified_address
+        if self.bytes_in_flight.is_zero()
+            && handshake_status.peer_verified_address
         {
             self.loss_timer.clear();
             return;
@@ -697,9 +695,9 @@ impl RecoveryOps for GRecovery {
     }
 
     fn should_elicit_ack(&self, epoch: packet::Epoch) -> bool {
-        self.epochs[epoch].loss_probes > 0 ||
-            self.outstanding_non_ack_eliciting >=
-                MAX_OUTSTANDING_NON_ACK_ELICITING
+        self.epochs[epoch].loss_probes > 0
+            || self.outstanding_non_ack_eliciting
+                >= MAX_OUTSTANDING_NON_ACK_ELICITING
     }
 
     fn next_acked_frame(&mut self, epoch: packet::Epoch) -> Option<frame::Frame> {
@@ -800,8 +798,6 @@ impl RecoveryOps for GRecovery {
             self.set_loss_detection_timer(handshake_status, time_sent);
         }
 
-        self.bytes_sent += sent_bytes;
-
         trace!("{trace_id} {self:?}");
     }
 
@@ -855,8 +851,8 @@ impl RecoveryOps for GRecovery {
         self.epochs[epoch].largest_acked_packet = Some(largest_acked_pkt_num);
 
         // Check if largest packet is newly acked.
-        let update_rtt = largest_newly_acked.pkt_num == largest_acked_pkt_num &&
-            has_ack_eliciting;
+        let update_rtt = largest_newly_acked.pkt_num == largest_acked_pkt_num
+            && has_ack_eliciting;
         if update_rtt {
             let latest_rtt = now - largest_newly_acked.time_sent;
             self.rtt_stats.update_rtt(
@@ -1014,6 +1010,11 @@ impl RecoveryOps for GRecovery {
         let epoch = &mut self.epochs[epoch];
         self.bytes_in_flight
             .saturating_subtract(epoch.discard(&mut self.pacer), now);
+
+        // Discarding a packet number space is forward progress, so the PTO
+        // backoff starts over (RFC 9002, Appendix A.11).
+        self.pto_count = 0;
+
         self.set_loss_detection_timer(handshake_status, now);
     }
 
@@ -1035,11 +1036,6 @@ impl RecoveryOps for GRecovery {
     }
 
     fn cwnd_available(&self) -> usize {
-        // Ignore cwnd when sending probe packets.
-        if self.epochs.iter().any(|e| e.loss_probes > 0) {
-            return usize::MAX;
-        }
-
         self.cwnd().saturating_sub(self.bytes_in_flight.get())
     }
 
@@ -1103,12 +1099,12 @@ impl RecoveryOps for GRecovery {
     }
 
     fn use_brutal(&mut self, bytes_per_second: u64) -> bool {
-        self.pacer.use_brutal(bytes_per_second, self.max_datagram_size);
+        self.pacer
+            .use_brutal(bytes_per_second, self.max_datagram_size);
         self.time_sent_set_to_now = false;
         true
     }
 
-    #[cfg(test)]
     fn sent_packets_len(&self, epoch: packet::Epoch) -> usize {
         self.epochs[epoch].sent_packets.len()
     }
@@ -1359,8 +1355,8 @@ mod tests {
             // The initial time-threshold overhead reaches `1.0` after three
             // rounds of doubling.
             let new_time_threshold = if subsequent_loss_count <= 3 {
-                1.0 + INITIAL_TIME_THRESHOLD_OVERHEAD *
-                    2_f64.powi(subsequent_loss_count as i32)
+                1.0 + INITIAL_TIME_THRESHOLD_OVERHEAD
+                    * 2_f64.powi(subsequent_loss_count as i32)
             } else {
                 2.0
             };
@@ -1397,9 +1393,7 @@ mod tests {
     fn use_brutal_replaces_the_sender() {
         let mut config = Config::new(crate::PROTOCOL_VERSION).unwrap();
         config.set_cc_algorithm(CongestionControlAlgorithm::CUBIC);
-        assert!(
-            GRecovery::new(&RecoveryConfig::from_config(&config)).is_none()
-        );
+        assert!(GRecovery::new(&RecoveryConfig::from_config(&config)).is_none());
 
         config.set_cc_algorithm(CongestionControlAlgorithm::Bbr2Gcongestion);
         let mut r =

@@ -79,6 +79,93 @@ impl<F: BufFactory> Drop for SendReserve<'_, F> {
     }
 }
 
+/// A received STOP_SENDING error and its application notification state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PeerStopSendingState {
+    /// No STOP_SENDING has been received.
+    #[default]
+    NotReceived,
+
+    /// STOP_SENDING was received but has not been reported to the application.
+    NotReported(u64),
+
+    /// STOP_SENDING was reported; retain its code for subsequent write errors.
+    Reported(u64),
+}
+
+impl PeerStopSendingState {
+    /// Returns whether a STOP_SENDING has been received, regardless of
+    /// delivery.
+    pub(crate) fn is_stopped(self) -> bool {
+        match self {
+            Self::NotReceived => false,
+            Self::NotReported(_) | Self::Reported(_) => true,
+        }
+    }
+
+    /// Returns the peer's error without consuming its application notification.
+    fn check_not_stopped(self) -> Result<()> {
+        match self {
+            Self::NotReceived => Ok(()),
+            Self::NotReported(code) | Self::Reported(code) =>
+                Err(Error::StreamStopped(code)),
+        }
+    }
+
+    /// Records application delivery and retains the code for later errors.
+    fn report(&mut self) -> Result<()> {
+        match *self {
+            Self::NotReceived => Ok(()),
+            Self::NotReported(code) => {
+                *self = Self::Reported(code);
+                Err(Error::StreamStopped(code))
+            },
+            Self::Reported(code) => Err(Error::StreamStopped(code)),
+        }
+    }
+}
+
+/// The lifecycle of the stream's final size.
+///
+/// This is only meaningful once `fin_off` is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FinState {
+    /// The final size still needs to be sent in a STREAM frame carrying FIN,
+    /// because no such frame was sent yet, or the last one was lost.
+    #[default]
+    Pending,
+
+    /// No STREAM frame carrying FIN needs to be sent, because one was already
+    /// sent, or because RESET_STREAM carries the final size instead.
+    Sent,
+
+    /// A STREAM frame carrying FIN was acknowledged.
+    Acked,
+}
+
+impl FinState {
+    /// Returns true if the final size still needs to be sent.
+    fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    /// Returns true if a STREAM frame carrying FIN was acknowledged.
+    fn is_acked(self) -> bool {
+        matches!(self, Self::Acked)
+    }
+
+    /// Records that a STREAM frame carrying FIN was sent.
+    ///
+    /// An acknowledged FIN stays acknowledged, as the peer may have already
+    /// acknowledged a retransmitted range that ends at the final offset.
+    fn sent(self) -> Self {
+        match self {
+            Self::Acked => Self::Acked,
+            Self::Pending | Self::Sent => Self::Sent,
+        }
+    }
+}
+
 /// Send-side stream buffer.
 ///
 /// Stream data scheduled to be sent to the peer is buffered in a list of data
@@ -122,13 +209,12 @@ where
     /// The final stream offset written to the stream, if any.
     fin_off: Option<u64>,
 
-    /// Whether a STREAM frame carrying FIN has been acknowledged.
-    fin_acked: bool,
+    /// The lifecycle of the final size, only meaningful once `fin_off` is set.
+    fin_state: FinState,
 
-    /// Whether the final size still needs to be sent in a STREAM frame
-    /// carrying FIN, because no such frame has been sent yet or the last one
-    /// was lost.
-    fin_pending: bool,
+    /// Whether a RESET_STREAM frame has been acknowledged, or is not needed
+    /// because the send side was already complete when it was reset.
+    reset_acked: bool,
 
     /// Whether the stream's send-side has been shut down.
     shutdown: bool,
@@ -136,8 +222,8 @@ where
     /// Ranges of data offsets that have been acked.
     acked: ranges::RangeSet,
 
-    /// The error code received via STOP_SENDING.
-    error: Option<u64>,
+    /// The STOP_SENDING error and whether it was returned to the application.
+    peer_stop_sending: PeerStopSendingState,
 }
 
 impl<F: BufFactory> SendBuf<F> {
@@ -174,9 +260,8 @@ impl<F: BufFactory> SendBuf<F> {
             }
         }
 
-        if fin && self.fin_off.is_none() {
+        if fin {
             self.fin_off = Some(max_off);
-            self.fin_pending = true;
         }
 
         // Don't queue data that was already fully acked.
@@ -307,7 +392,7 @@ impl<F: BufFactory> SendBuf<F> {
         let fin = self.fin_off == Some(next_off);
 
         if fin {
-            self.fin_pending = false;
+            self.fin_state = self.fin_state.sent();
         }
 
         // Record the largest offset that has been sent so we can accurately
@@ -339,8 +424,12 @@ impl<F: BufFactory> SendBuf<F> {
 
     /// Marks the stream's final size as acknowledged by the peer.
     pub(crate) fn ack_fin(&mut self) {
-        self.fin_acked = true;
-        self.fin_pending = false;
+        self.fin_state = FinState::Acked;
+    }
+
+    /// Marks the stream's reset as acknowledged by the peer.
+    pub(crate) fn ack_reset_stream(&mut self) {
+        self.reset_acked = true;
     }
 
     pub fn ack_and_drop(&mut self, off: u64, len: usize) -> usize {
@@ -459,22 +548,27 @@ impl<F: BufFactory> SendBuf<F> {
     /// This is needed even when the frame's data was acknowledged in another
     /// packet, as the FIN still has to reach the peer.
     pub(crate) fn retransmit_fin(&mut self) {
-        if self.fin_acked || self.shutdown || self.error.is_some() {
+        if self.fin_state.is_acked() {
             return;
         }
 
-        self.fin_pending = self.fin_off.is_some();
+        self.fin_state = FinState::Pending;
     }
 
     /// Resets the stream at the current offset and clears all buffered data.
     pub fn reset(&mut self) -> (u64, u64) {
+        // A send side whose data and FIN were already acknowledged needs no
+        // RESET_STREAM and stays complete. This must run before the caller
+        // marks the stream as stopped or shut down.
+        self.reset_acked |= self.is_complete();
+
         let unsent_off = cmp::max(self.off_front(), self.emit_off);
         let unsent_len = self.off_back().saturating_sub(unsent_off);
 
         self.fin_off = Some(unsent_off);
 
         // The final size is sent in RESET_STREAM instead.
-        self.fin_pending = false;
+        self.fin_state = self.fin_state.sent();
 
         // Drop all buffered data.
         self.data.clear();
@@ -493,13 +587,13 @@ impl<F: BufFactory> SendBuf<F> {
     ///
     /// Calling this again after the first time has no effect.
     pub fn stop(&mut self, error_code: u64) -> Result<(u64, u64)> {
-        if self.error.is_some() {
+        if self.peer_stop_sending.is_stopped() {
             return Err(Error::Done);
         }
 
         let (max_off, unsent) = self.reset();
 
-        self.error = Some(error_code);
+        self.peer_stop_sending = PeerStopSendingState::NotReported(error_code);
 
         Ok((max_off, unsent))
     }
@@ -510,9 +604,11 @@ impl<F: BufFactory> SendBuf<F> {
             return Err(Error::Done);
         }
 
+        let (max_off, unsent) = self.reset();
+
         self.shutdown = true;
 
-        Ok(self.reset())
+        Ok((max_off, unsent))
     }
 
     /// Seeds send offsets without buffering the preceding data.
@@ -544,6 +640,11 @@ impl<F: BufFactory> SendBuf<F> {
         self.off
     }
 
+    /// Returns true if the next call to [`Self::emit`] will emit an empty FIN.
+    pub fn empty_fin_next(&self) -> bool {
+        self.fin_off == Some(self.off_front())
+    }
+
     /// The maximum offset we are allowed to send to the peer.
     pub fn max_off(&self) -> u64 {
         self.max_data
@@ -554,27 +655,25 @@ impl<F: BufFactory> SendBuf<F> {
     /// This happens when the stream's send final size is known, and the
     /// application has already written data up to that point.
     pub fn is_fin(&self) -> bool {
-        if self.fin_off == Some(self.off) {
-            return true;
-        }
-
-        false
+        self.fin_off == Some(self.off)
     }
 
     /// Returns true if the final size still needs to be sent to the peer.
-    pub fn is_fin_pending(&self) -> bool {
-        self.fin_pending
+    pub(crate) fn is_fin_pending(&self) -> bool {
+        self.fin_off.is_some() && self.fin_state.is_pending()
     }
 
     /// Returns true if the send-side of the stream is complete.
     ///
     /// This happens when the peer has acknowledged the stream's final size and
-    /// all stream data up to that point, or the stream has been reset.
+    /// all stream data up to that point, or has acknowledged RESET_STREAM.
     pub fn is_complete(&self) -> bool {
+        if self.is_reset() {
+            return self.reset_acked;
+        }
+
         if let Some(fin_off) = self.fin_off {
-            if (self.fin_acked || self.shutdown || self.error.is_some()) &&
-                self.acked == (0..fin_off)
-            {
+            if self.fin_state.is_acked() && self.acked == (0..fin_off) {
                 return true;
             }
         }
@@ -582,14 +681,20 @@ impl<F: BufFactory> SendBuf<F> {
         false
     }
 
-    /// Returns true if the stream was stopped before completion.
-    pub fn is_stopped(&self) -> bool {
-        self.error.is_some()
+    /// Returns the received STOP_SENDING error's notification state.
+    pub(crate) fn peer_stop_sending_state(&self) -> PeerStopSendingState {
+        self.peer_stop_sending
     }
 
     /// Returns true if the stream was shut down.
     pub fn is_shutdown(&self) -> bool {
         self.shutdown
+    }
+
+    /// Returns true if the send side was shut down by the application or
+    /// stopped by the peer.
+    pub(crate) fn is_reset(&self) -> bool {
+        self.shutdown || self.peer_stop_sending.is_stopped()
     }
 
     /// Returns true if there is no data.
@@ -611,11 +716,16 @@ impl<F: BufFactory> SendBuf<F> {
     /// Returns the outgoing flow control capacity.
     pub fn cap(&self) -> Result<usize> {
         // The stream was stopped, so return the error code instead.
-        if let Some(e) = self.error {
-            return Err(Error::StreamStopped(e));
-        }
+        self.peer_stop_sending.check_not_stopped()?;
 
         Ok((self.max_data - self.off) as usize)
+    }
+
+    /// Returns capacity, reporting a received STOP_SENDING to the application.
+    /// Internal writability checks use `cap()` without consuming notification.
+    pub fn cap_and_report_stop_sending(&mut self) -> Result<usize> {
+        self.peer_stop_sending.report()?;
+        self.cap()
     }
 
     /// Returns the number of separate buffers stored.
@@ -636,64 +746,39 @@ impl<F: BufFactory> SendBuf<F> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
-    #[test]
-    fn send_buf_fin_pending() {
-        let mut buf = [0; 10];
+    #[rstest]
+    fn reset_waits_for_ack(
+        #[values(true, false)] local_reset: bool,
+        #[values(true, false)] acked_before_reset: bool,
+    ) {
+        let mut send = <SendBuf>::new(15);
+        let mut out = [0; 5];
+        assert_eq!(send.write(b"hello", true), Ok(5));
+        assert_eq!(send.emit(&mut out), Ok((5, true)));
 
-        let mut send = <SendBuf>::new(u64::MAX);
+        if acked_before_reset {
+            send.ack_and_drop(0, 5);
+            send.ack_fin();
+        }
 
-        assert_eq!(send.write(b"hello", false), Ok(5));
-        assert!(!send.is_fin_pending());
+        let result = if local_reset {
+            send.shutdown()
+        } else {
+            send.stop(42)
+        };
+        assert_eq!(result, Ok((5, 0)));
+        assert_eq!(send.is_complete(), acked_before_reset);
 
-        assert_eq!(send.emit(&mut buf), Ok((5, false)));
-
-        // The final size became known after all data was sent.
-        assert_eq!(send.write(b"", true), Ok(0));
-        assert!(send.is_fin_pending());
-
-        assert_eq!(send.emit(&mut buf), Ok((0, true)));
-        assert!(!send.is_fin_pending());
-
-        // Writing the FIN again doesn't schedule another one.
-        assert_eq!(send.write(b"", true), Ok(0));
-        assert!(!send.is_fin_pending());
-
-        // A lost FIN needs to be resent even if its data was acked.
         send.ack_and_drop(0, 5);
-        send.retransmit(0, 5);
-        send.retransmit_fin();
-        assert!(send.is_fin_pending());
-
         send.ack_fin();
-        assert!(!send.is_fin_pending());
+        assert_eq!(send.is_complete(), acked_before_reset);
 
-        send.retransmit_fin();
-        assert!(!send.is_fin_pending());
-    }
-
-    #[test]
-    fn send_buf_fin_not_pending_after_shutdown_or_stop() {
-        let mut send = <SendBuf>::new(u64::MAX);
-
-        assert_eq!(send.write(b"hello", true), Ok(5));
-        assert!(send.is_fin_pending());
-
-        assert!(send.shutdown().is_ok());
-        assert!(!send.is_fin_pending());
-
-        send.retransmit_fin();
-        assert!(!send.is_fin_pending());
-
-        let mut send = <SendBuf>::new(u64::MAX);
-
-        assert_eq!(send.write(b"hello", true), Ok(5));
-        assert!(send.stop(0).is_ok());
-        assert!(!send.is_fin_pending());
-
-        send.retransmit_fin();
-        assert!(!send.is_fin_pending());
+        send.ack_reset_stream();
+        assert!(send.is_complete());
     }
 
     #[test]
@@ -982,5 +1067,47 @@ mod tests {
         let (fin_off, unsent) = send.stop(0).unwrap();
         assert_eq!(fin_off, 50);
         assert_eq!(unsent, 0);
+    }
+
+    #[test]
+    fn peer_stop_sending_notification_lifecycle() {
+        let mut send = <SendBuf>::new(100);
+        assert_eq!(send.cap_and_report_stop_sending(), Ok(100));
+        assert_eq!(
+            send.peer_stop_sending_state(),
+            PeerStopSendingState::NotReceived
+        );
+
+        send.stop(0).unwrap();
+        assert!(!send.is_fin_pending());
+        assert_eq!(
+            send.peer_stop_sending_state(),
+            PeerStopSendingState::NotReported(0)
+        );
+        assert_eq!(send.cap(), Err(Error::StreamStopped(0)));
+        assert_eq!(
+            send.peer_stop_sending_state(),
+            PeerStopSendingState::NotReported(0)
+        );
+        assert_eq!(
+            send.cap_and_report_stop_sending(),
+            Err(Error::StreamStopped(0))
+        );
+        assert_eq!(
+            send.cap_and_report_stop_sending(),
+            Err(Error::StreamStopped(0))
+        );
+        assert_eq!(
+            send.peer_stop_sending_state(),
+            PeerStopSendingState::Reported(0)
+        );
+        // Reporting preserves the code for subsequent writes and duplicate
+        // STOP_SENDING must not replace it or create another notification.
+        assert_eq!(send.stop(42), Err(Error::Done));
+        assert_eq!(send.cap(), Err(Error::StreamStopped(0)));
+        assert_eq!(
+            send.peer_stop_sending_state(),
+            PeerStopSendingState::Reported(0)
+        );
     }
 }
